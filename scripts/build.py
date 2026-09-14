@@ -4,8 +4,9 @@ import sys
 from pathlib import Path
 
 TARGETS = {
-    "mywe":        {"name": "MyWE",        "script": "src/gui.py"},
-    "headlessgui": {"name": "HeadlessGUI", "script": "headlessgui.py"},
+    "mywe":        {"name": "MyWE",        "script": "src/gui.py",     "console": False},
+    "headlessgui": {"name": "HeadlessGUI", "script": "headlessgui.py", "console": False},
+    "headless":    {"name": "Headless",    "script": "headless.py",    "console": True},
 }
 
 
@@ -26,7 +27,6 @@ def build(target):
         sys.executable,
         "-m",
         "PyInstaller",
-        "--noconsole",
         "--onefile",
         "--name",
         cfg["name"],
@@ -45,8 +45,10 @@ def build(target):
         "--exclude-module", "multiprocessing",
         "--exclude-module", "asyncio",
         "--exclude-module", "test",
-        str(main_file),
     ]
+    if not cfg["console"]:
+        cmd.append("--noconsole")
+    cmd.append(str(main_file))
 
     # Run PyInstaller from the project root directory
     result = subprocess.run(cmd, cwd=root_dir)

@@ -75,12 +75,12 @@ For a quick terminal check without launching the GUI:
 python main.py
 ```
 
-### Build Standalone Executable (.exe)
-To package the app into a standalone Windows executable (`dist/MyWE.exe`):
+### Build Standalone Executables (.exe)
+To package the desktop app into a standalone Windows executable (`dist/MyWE.exe`):
 ```bash
 python scripts/build.py
 ```
-Use `python scripts/build.py headlessgui` to build the remote widget (`dist/HeadlessGUI.exe`) instead.
+Other targets: `python scripts/build.py headlessgui` builds the remote widget (`dist/HeadlessGUI.exe`), and `python scripts/build.py headless` builds the headless server itself (`dist/Headless.exe`, console app — put a `config.json` with your credentials and `HEADLESS_API_KEY` next to it).
 
 ---
 

@@ -109,7 +109,9 @@ AUTO_RETRY_DELAY  = 45.0    # seconds
 
 def safe_print(*args, **kwargs):
     try:
-        print(*args, **kwargs)
+        # flush=True so startup output (incl. the API key / dashboard URL) shows
+        # immediately in consoles and redirected logs, not on buffer fill
+        print(*args, **kwargs, flush=True)
     except Exception:
         pass
 
@@ -920,10 +922,10 @@ def main():
         API_KEY = secrets.token_urlsafe(24)
         cfg["HEADLESS_API_KEY"] = API_KEY
         save_config(cfg)
-        safe_print("[HEADLESS] no HEADLESS_API_KEY in config.json — generated a new one and saved it.")
+        safe_print("[HEADLESS] no HEADLESS_API_KEY in config.json - generated a new one and saved it.")
 
     if not _cfg.get("LANDLINE") or not _cfg.get("MY_WE_PASSWORD"):
-        safe_print("[INFO] LANDLINE / MY_WE_PASSWORD are not set in config.json — logins will fail until configured.")
+        safe_print("[INFO] LANDLINE / MY_WE_PASSWORD are not set in config.json - logins will fail until configured.")
 
     threading.Thread(target=worker_loop, args=(args.interval,), daemon=True).start()
 
