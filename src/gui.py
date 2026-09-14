@@ -257,6 +257,18 @@ class Win32Tray:
             return 0
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
+    def update_tooltip(self, text):
+        """Updates the tray icon hover tooltip (safe to call from any thread)."""
+        self.tooltip = (text or "")[:127]
+        try:
+            if self.hwnd and hasattr(self, "_nid"):
+                nid = self._nid
+                nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+                nid.szTip = self.tooltip
+                shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+        except Exception:
+            pass
+
     def stop(self):
         self._running = False
         if self.hwnd:
@@ -493,6 +505,11 @@ BASE_DIR     = os.path.dirname(get_config_path())
 SESSION_FILE = os.path.join(BASE_DIR, "session_data.json")
 LOG_FILE     = os.path.join(BASE_DIR, "quota_log.json")
 
+# Auto re-login rate limiting: at most 3 automatic logins inside any rolling hour.
+# Once exhausted, the widget asks for a manual "Relogin" click.
+AUTO_LOGIN_LIMIT  = 3
+AUTO_LOGIN_WINDOW = 3600.0  # seconds
+
 
 # ---------------------------------------------------------------------------
 # Utilities & Backend API Flows
@@ -605,7 +622,37 @@ def fetch_quota(session_data):
         if total == 0 and (used + remain) > 0:
             total = used + remain
 
-        return {"used": used, "remain": remain, "total": total}
+        # Days left until renewal, plus the offer name for display.
+        remaining_days = None
+        offer_name = ""
+        for item in quota["body"]:
+            if not offer_name:
+                offer_name = item.get("offerName", "") or ""
+            for detail in (item.get("freeUnitBeanDetailList") or []):
+                days = detail.get("remainingDaysForRenewal")
+                if days is None:
+                    continue
+                try:
+                    days = int(days)
+                except (TypeError, ValueError):
+                    continue
+                if remaining_days is None or days > remaining_days:
+                    remaining_days = days
+
+        # Fallback: derive days from the quota expireTime timestamp (ms epoch).
+        if remaining_days is None:
+            for item in quota["body"]:
+                expire_ms = item.get("expireTime")
+                if expire_ms:
+                    try:
+                        remaining_days = max(0, math.ceil((expire_ms / 1000.0 - time.time()) / 86400.0))
+                    except (TypeError, ValueError):
+                        pass
+                    if remaining_days is not None:
+                        break
+
+        return {"used": used, "remain": remain, "total": total,
+                "remaining_days": remaining_days, "offer_name": offer_name}
     except Exception:
         return None
 
@@ -978,16 +1025,20 @@ class QuotaWidget:
         self.root = root
         self.root.title("WE Quota Tracker")
         self.root.overrideredirect(True)
-        self.root.geometry("260x340")
+        self.root.geometry("280x410")
 
-        self.is_dragging      = False
-        self.is_refreshing    = False
-        self.is_settings_open = False
-        self.after_id         = None
+        self.is_dragging       = False
+        self.is_refreshing     = False
+        self.is_settings_open  = False
+        self.after_id          = None
+        self._relogin_after_id = None
+
+        # Auto-login rate limiting: timestamps of automatic logins (rolling hour)
+        self.auto_login_times = []
 
         # Position at top right corner
         screen_width = self.root.winfo_screenwidth()
-        self.start_x = screen_width - 280
+        self.start_x = screen_width - 300
         self.start_y = 20
         self.reset_position()
 
@@ -997,6 +1048,9 @@ class QuotaWidget:
         self.accent_color = "#8c7ae6"
         self.arc_bg       = "#2f3640"
         self.sub_text     = "#a4b0be"
+        self.green        = "#2ecc71"
+        self.yellow       = "#f1c40f"
+        self.red          = "#e74c3c"
 
         self.root.configure(bg=self.bg_color)
 
@@ -1006,7 +1060,7 @@ class QuotaWidget:
             normal_color=self.sub_text, hover_color="#ffffff",
             bg=self.bg_color, command=self.open_settings
         )
-        self.btn_settings.place(x=205, y=6, width=22, height=22)
+        self.btn_settings.place(x=226, y=6, width=22, height=22)
 
         # Close button (hides to tray)
         self.btn_exit = tk.Button(
@@ -1015,25 +1069,33 @@ class QuotaWidget:
             activebackground="#e84118", activeforeground="white",
             borderwidth=0, font=("Segoe UI", 10), cursor="hand2"
         )
-        self.btn_exit.place(x=232, y=6, width=22, height=22)
+        self.btn_exit.place(x=252, y=6, width=22, height=22)
 
         self.lbl_title = tk.Label(root, text="WE Quota Tracker", fg=self.fg_color, bg=self.bg_color, font=("Segoe UI", 11, "bold"))
-        self.lbl_title.pack(pady=(12, 0))
+        self.lbl_title.pack(pady=(10, 0))
 
-        self.canvas = tk.Canvas(self.root, width=260, height=170, bg=self.bg_color, highlightthickness=0)
+        # Subtitle: plan / offer name (filled after a successful fetch)
+        self.lbl_offer = tk.Label(root, text="", fg=self.sub_text, bg=self.bg_color, font=("Segoe UI", 8))
+        self.lbl_offer.pack(pady=(0, 2))
+
+        self.canvas = tk.Canvas(self.root, width=280, height=185, bg=self.bg_color, highlightthickness=0)
         self.canvas.pack()
 
-        self.cx, self.cy = 130, 85
-        self.r = 65
+        self.cx, self.cy = 140, 92
+        self.r = 70
 
-        self.canvas.create_oval(self.cx - self.r, self.cy - self.r, self.cx + self.r, self.cy + self.r, outline=self.arc_bg, width=12)
-        self.arc = self.canvas.create_arc(self.cx - self.r, self.cy - self.r, self.cx + self.r, self.cy + self.r, start=90, extent=0, outline=self.accent_color, width=12, style=tk.ARC)
+        self.canvas.create_oval(self.cx - self.r, self.cy - self.r, self.cx + self.r, self.cy + self.r, outline=self.arc_bg, width=13)
+        self.arc = self.canvas.create_arc(self.cx - self.r, self.cy - self.r, self.cx + self.r, self.cy + self.r, start=90, extent=0, outline=self.accent_color, width=13, style=tk.ARC)
 
-        self.lbl_gb        = self.canvas.create_text(self.cx, self.cy - 10, text="-- GB",       fill=self.fg_color, font=("Segoe UI", 20, "bold"))
-        self.lbl_remain_of = self.canvas.create_text(self.cx, self.cy + 15, text="Remaining of", fill=self.sub_text, font=("Segoe UI", 9))
-        self.lbl_total     = self.canvas.create_text(self.cx, self.cy + 30, text="-- GB",       fill=self.fg_color, font=("Segoe UI", 9, "bold"))
+        self.lbl_gb        = self.canvas.create_text(self.cx, self.cy - 16, text="-- GB",       fill=self.fg_color, font=("Segoe UI", 19, "bold"))
+        self.lbl_percent   = self.canvas.create_text(self.cx, self.cy + 6,  text="",             fill=self.sub_text, font=("Segoe UI", 8))
+        self.lbl_total     = self.canvas.create_text(self.cx, self.cy + 24, text="Remaining",    fill=self.fg_color, font=("Segoe UI", 9, "bold"))
 
-        self.lbl_recent = tk.Label(self.root, text="", fg="#e1b12c", bg=self.bg_color, font=("Segoe UI", 9))
+        # Days left until renewal
+        self.lbl_days = tk.Label(self.root, text="", fg=self.sub_text, bg=self.bg_color, font=("Segoe UI", 9, "bold"))
+        self.lbl_days.pack(pady=(4, 0))
+
+        self.lbl_recent = tk.Label(self.root, text="", fg=self.yellow, bg=self.bg_color, font=("Segoe UI", 8))
         self.lbl_recent.pack(pady=(2, 0))
 
         self.lbl_timestamp = tk.Label(self.root, text="Not updated yet", fg=self.sub_text, bg=self.bg_color, font=("Segoe UI", 8))
@@ -1042,16 +1104,18 @@ class QuotaWidget:
         # Action button centered: "Refresh" when active, "Relogin" when expired
         self.btn_refresh = tk.Button(
             self.root, text="Refresh", command=self.manual_refresh,
-            bg="#8c7ae6", fg="white", borderwidth=0, padx=20, pady=5,
+            bg=self.accent_color, fg="white", borderwidth=0, relief=tk.FLAT,
             cursor="hand2", font=("Segoe UI", 9, "bold"),
-            activebackground="#7b6bd4", activeforeground="white"
+            activebackground="#7b6bd4", activeforeground="white", padx=20, pady=6
         )
-        self.btn_refresh.pack(pady=(8, 4))
+        self.btn_refresh.pack(pady=(10, 4), fill=tk.X, padx=28)
+        self.btn_refresh.bind("<Enter>", self._on_refresh_hover)
+        self.btn_refresh.bind("<Leave>",  self._on_refresh_leave)
 
         self.lbl_footer = tk.Label(self.root, text="Created by SPY", fg=self.sub_text, bg=self.bg_color, font=("Segoe UI", 8, "italic"))
         self.lbl_footer.pack(side=tk.BOTTOM, pady=(0, 6))
 
-        for widget in (self.root, self.canvas, self.lbl_title, self.lbl_recent, self.lbl_timestamp, self.lbl_footer):
+        for widget in (self.root, self.canvas, self.lbl_title, self.lbl_offer, self.lbl_days, self.lbl_recent, self.lbl_timestamp, self.lbl_footer):
             widget.bind("<ButtonPress-1>",   self.start_move)
             widget.bind("<ButtonRelease-1>", self.stop_move)
             widget.bind("<B1-Motion>",       self.on_motion)
@@ -1059,13 +1123,23 @@ class QuotaWidget:
         self.x = 0
         self.y = 0
 
+        self.on_startup()
+        self.setup_tray_icon()
+
+    def on_startup(self):
+        """First-run check; overridden by subclasses (e.g. headlessgui) that use a different config."""
         cfg = load_config()
         if not cfg.get("LANDLINE") or not cfg.get("MY_WE_PASSWORD"):
             self.root.after(300, self.open_settings)
         else:
             self.schedule_refresh(0)
 
-        self.setup_tray_icon()
+    def _on_refresh_hover(self, _event=None):
+        if str(self.btn_refresh.cget("state")) == "normal":
+            self.btn_refresh.config(bg="#7b6bd4")
+
+    def _on_refresh_leave(self, _event=None):
+        self.btn_refresh.config(bg=self.accent_color)
 
     def reset_position(self):
         self.root.geometry(f"+{self.start_x}+{self.start_y}")
@@ -1078,11 +1152,10 @@ class QuotaWidget:
         self.is_settings_open = False
 
     def _on_settings_saved(self):
-        if os.path.exists(SESSION_FILE):
-            try:
-                os.remove(SESSION_FILE)
-            except Exception:
-                pass
+        self._cancel_pending_relogin()
+        self._remove_session_file()
+        # New/updated credentials get a fresh auto-login budget.
+        self.auto_login_times = []
         self.schedule_refresh(0)
 
     def show_window(self):
@@ -1146,10 +1219,61 @@ class QuotaWidget:
             y = self.root.winfo_y() + (event.y - self.y)
             self.root.geometry(f"+{x}+{y}")
 
+    # ------------------------------------------------------------------
+    # Auto re-login (max 3 automatic logins per rolling hour)
+    # ------------------------------------------------------------------
+
+    def _auto_login_attempts_left(self):
+        now = time.time()
+        self.auto_login_times = [t for t in self.auto_login_times if now - t < AUTO_LOGIN_WINDOW]
+        return AUTO_LOGIN_LIMIT - len(self.auto_login_times)
+
+    def _remove_session_file(self):
+        if os.path.exists(SESSION_FILE):
+            try:
+                os.remove(SESSION_FILE)
+            except Exception:
+                pass
+
+    def _cancel_pending_relogin(self):
+        if self._relogin_after_id:
+            try:
+                self.root.after_cancel(self._relogin_after_id)
+            except Exception:
+                pass
+            self._relogin_after_id = None
+
+    def _try_auto_relogin(self, reason="Session expired"):
+        """Attempts an automatic re-login if the hourly budget allows it."""
+        self._cancel_pending_relogin()
+        left = self._auto_login_attempts_left()
+        if left > 0:
+            self.auto_login_times.append(time.time())
+            left -= 1
+            safe_print(f"[AUTO-LOGIN] {reason} - auto re-login starting ({left} attempt(s) left this hour)")
+            self.do_relogin()
+        else:
+            self._require_manual_relogin(reason)
+
+    def _require_manual_relogin(self, reason):
+        self.is_refreshing = False
+        self._remove_session_file()
+        now_str = time.strftime("%I:%M:%S %p")
+        self.btn_refresh.config(state="normal", text="Relogin")
+        self.canvas.itemconfig(self.lbl_gb,      text="Login limit", fill=self.red)
+        self.canvas.itemconfig(self.lbl_percent, text="3 auto-logins/hour used")
+        self.canvas.itemconfig(self.lbl_total,   text="Click Relogin")
+        self.canvas.itemconfig(self.arc, extent=0, outline=self.red)
+        self.lbl_days.config(text="")
+        self.lbl_recent.config(text="")
+        self.lbl_timestamp.config(text=f"{reason} - {now_str}")
+        safe_print(f"[AUTO-LOGIN] Hourly limit reached ({reason}); manual relogin required.")
+
     def manual_refresh(self):
         if self.is_refreshing:
             return
-        if self.btn_refresh.cget("text") in ("Relogin", "Re-login") or not os.path.exists(SESSION_FILE):
+        if self.btn_refresh.cget("text") == "Relogin" or not os.path.exists(SESSION_FILE):
+            self._cancel_pending_relogin()
             self.do_relogin()
             return
 
@@ -1162,11 +1286,12 @@ class QuotaWidget:
         if self.after_id:
             self.root.after_cancel(self.after_id)
             self.after_id = None
+        self._cancel_pending_relogin()
         self.is_refreshing = True
         self.btn_refresh.config(state="disabled", text="Logging in...")
-        self.canvas.itemconfig(self.lbl_gb,        text="Login...")
-        self.canvas.itemconfig(self.lbl_remain_of, text="Solving")
-        self.canvas.itemconfig(self.lbl_total,     text="Captcha...")
+        self.canvas.itemconfig(self.lbl_gb,      text="Login...")
+        self.canvas.itemconfig(self.lbl_percent, text="please wait")
+        self.canvas.itemconfig(self.lbl_total,   text="")
         self.lbl_timestamp.config(text="Authenticating...")
 
         def login_thread():
@@ -1179,24 +1304,29 @@ class QuotaWidget:
         threading.Thread(target=login_thread, daemon=True).start()
 
     def on_login_success(self, session_data):
-        self.canvas.itemconfig(self.lbl_gb,        text="Success")
-        self.canvas.itemconfig(self.lbl_remain_of, text="")
-        self.canvas.itemconfig(self.lbl_total,     text="Fetching...")
+        self.canvas.itemconfig(self.lbl_gb,      text="Success")
+        self.canvas.itemconfig(self.lbl_percent, text="")
+        self.canvas.itemconfig(self.lbl_total,   text="Fetching...")
         self.lbl_timestamp.config(text="Fetching quota...")
         self.refresh_job()
 
     def on_login_fail(self, error_msg):
         self.is_refreshing = False
-        if os.path.exists(SESSION_FILE):
-            try:
-                os.remove(SESSION_FILE)
-            except Exception:
-                pass
-        self.btn_refresh.config(state="normal", text="Relogin")
-        self.canvas.itemconfig(self.lbl_gb,        text="Failed")
-        self.canvas.itemconfig(self.lbl_remain_of, text="Click Relogin")
-        self.canvas.itemconfig(self.lbl_total,     text="to retry.")
-        self.lbl_timestamp.config(text="Login failed")
+        self._remove_session_file()
+        left = self._auto_login_attempts_left()
+        if left > 0:
+            # Failed login retries automatically while the hourly budget lasts.
+            self.btn_refresh.config(state="disabled", text="Waiting...")
+            self.canvas.itemconfig(self.lbl_gb,      text="Login failed", fill=self.red)
+            self.canvas.itemconfig(self.lbl_percent, text="auto-retry in 45s")
+            self.canvas.itemconfig(self.lbl_total,   text=f"{left} attempt(s) left this hour")
+            self.lbl_days.config(text="")
+            self.lbl_timestamp.config(text="Login failed - retrying automatically")
+            self._relogin_after_id = self.root.after(
+                45000, lambda: self._try_auto_relogin("retry after failed login")
+            )
+        else:
+            self._require_manual_relogin("login failed")
         safe_print(f"Login failed: {error_msg}")
 
     def schedule_refresh(self, delay_ms=120000):
@@ -1206,14 +1336,14 @@ class QuotaWidget:
 
     def refresh_job(self):
         if not os.path.exists(SESSION_FILE):
-            self.do_relogin()
+            self._try_auto_relogin("no saved session")
             return
 
         try:
             with open(SESSION_FILE, "r", encoding="utf-8") as f:
                 session_data = json.load(f)
         except Exception:
-            self.do_relogin()
+            self._try_auto_relogin("session file unreadable")
             return
 
         def fetch_thread():
@@ -1227,43 +1357,51 @@ class QuotaWidget:
         now_str = time.strftime("%I:%M:%S %p")
 
         if data is None:
-            if os.path.exists(SESSION_FILE):
-                try:
-                    os.remove(SESSION_FILE)
-                except Exception:
-                    pass
-            self.btn_refresh.config(state="normal", text="Relogin")
-            self.canvas.itemconfig(self.lbl_gb,        text="Expired")
-            self.canvas.itemconfig(self.lbl_remain_of, text="")
-            self.canvas.itemconfig(self.lbl_total,     text="Need login")
-            self.lbl_recent.config(text="")
-            self.lbl_timestamp.config(text=f"Expired at {now_str}")
-            self.canvas.itemconfig(self.arc, extent=0)
-            safe_print("Session expired, button changed to Relogin.")
+            self._try_auto_relogin("session expired")
+            return
+
+        self.btn_refresh.config(state="normal", text="Refresh")
+        used   = data['used']
+        remain = data['remain']
+        total  = data['total']
+        days   = data.get('remaining_days')
+        offer  = data.get('offer_name', "")
+
+        logs    = log_usage(used, remain, total)
+        used_30 = get_used_last_30_mins(logs)
+
+        fraction = max(0.0, min(1.0, remain / total)) if total > 0 else 0.0
+        ring_color = self.green if fraction >= 0.5 else (self.yellow if fraction >= 0.2 else self.red)
+
+        self.canvas.itemconfig(self.lbl_gb,      text=f"{remain:.2f} GB", fill=ring_color)
+        self.canvas.itemconfig(self.lbl_percent, text=f"{fraction * 100:.0f}% remaining")
+        self.canvas.itemconfig(self.lbl_total,   text=f"of {total:.0f} GB")
+
+        extent = -360.0 * fraction
+        if abs(extent) < 0.001:
+            extent = 0.0001
+        self.canvas.itemconfig(self.arc, extent=extent, outline=ring_color)
+
+        if days is None:
+            self.lbl_days.config(text="")
         else:
-            self.btn_refresh.config(state="normal", text="Refresh")
-            used   = data['used']
-            remain = data['remain']
-            total  = data['total']
+            day_color = self.red if days <= 3 else (self.yellow if days <= 7 else self.green)
+            word = "day" if days == 1 else "days"
+            self.lbl_days.config(text=f"⏳ {days} {word} until renewal", fg=day_color)
 
-            logs    = log_usage(used, remain, total)
-            used_30 = get_used_last_30_mins(logs)
+        self.lbl_offer.config(text=offer)
+        self.lbl_recent.config(text=f"Last 30 min: {used_30} GB used")
+        self.lbl_timestamp.config(text=f"Updated: {now_str}")
 
-            self.canvas.itemconfig(self.lbl_gb,        text=f"{remain:.2f} GB")
-            self.canvas.itemconfig(self.lbl_remain_of, text="Remaining of")
-            self.canvas.itemconfig(self.lbl_total,     text=f"{total:.0f} GB")
+        try:
+            tip = f"WE Quota Tracker - {remain:.1f} GB left"
+            if days is not None:
+                tip += f", {days}d to renewal"
+            self.tray.update_tooltip(tip)
+        except Exception:
+            pass
 
-            self.lbl_recent.config(text=f"In the last 30 min used {used_30} GB")
-            self.lbl_timestamp.config(text=f"Updated: {now_str}")
-
-            if total > 0:
-                fraction = max(0.0, min(1.0, remain / total))
-                extent = -360.0 * fraction
-                if abs(extent) < 0.001:
-                    extent = 0.0001
-                self.canvas.itemconfig(self.arc, extent=extent)
-
-            self.schedule_refresh(120000)
+        self.schedule_refresh(120000)
 
 
 # ---------------------------------------------------------------------------

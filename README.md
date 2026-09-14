@@ -12,7 +12,9 @@ Built with **zero external runtime dependencies** (standard Python library + nat
 
 ## Features
 
-- **Live Quota Tracking**: Real-time circular progress gauge showing remaining, used, and total gigabytes.
+- **Live Quota Tracking**: Real-time circular progress gauge showing remaining, used, and total gigabytes, with a color-coded ring (green / yellow / red) and percentage.
+- **Remaining Days Display**: Shows days left until quota renewal (`remainingDaysForRenewal` from the API, with an `expireTime`-based fallback), color-coded as the renewal date approaches.
+- **Smart Auto Re-Login**: When the session expires, the app re-authenticates automatically (captcha included) — up to **3 automatic logins per rolling hour**. After that, it stops and requires a manual "Relogin" click to avoid hammering the login endpoint. Saving credentials in Settings resets the budget.
 - **AI Captcha Solving**: Automatically resolves login captchas via Google Gemini (`gemini-3.1-flash`) using standard `urllib.request`.
 - **System Tray Integration**: Native Windows system tray integration via `ctypes` (`Shell_NotifyIconW`) with customizable popup menu (Show/Hide, Settings, Reset Position, Exit).
 - **Vector UI**: Crisp vector-rendered settings gear button via native Tkinter canvas (no Pillow dependency).
