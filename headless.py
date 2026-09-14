@@ -11,11 +11,20 @@ headlessgui.py desktop widget.
 Usage:
     python headless.py [--host 0.0.0.0] [--port 8787] [--interval 120]
 
-Endpoints:
-    GET  /              auto-refreshing HTML dashboard
+Endpoints (all require the API key):
+    GET  /              auto-refreshing HTML dashboard (open with ?key=YOUR_KEY)
+    GET  /history       usage history chart page (same key rules)
     GET  /api/quota     JSON snapshot of the latest quota state
+    GET  /api/history   JSON usage history (rolling 24-hour log)
     POST /api/relogin   manually trigger a re-login (always allowed;
                         ignores the 3-per-hour auto-login limit)
+
+Authentication:
+    Every request must present the API key, either via the "X-API-Key"
+    HTTP header or as "?key=YOUR_KEY" in the URL (so browsers can open
+    the dashboard). The key is read from HEADLESS_API_KEY in
+    config.json; if missing, a random key is generated and saved on
+    first run (it is also printed to the console at startup).
 
 Behaviour:
     * Polls the quota every --interval seconds.
@@ -23,12 +32,9 @@ Behaviour:
       per rolling hour; after that it waits for a manual relogin
       (the Relogin button on the dashboard, or POST /api/relogin).
 
-Config: reads LANDLINE / MY_WE_PASSWORD / GOOGLE_API_KEY from
-config.json next to this script (same file as the desktop app).
+Config: reads LANDLINE / MY_WE_PASSWORD / GOOGLE_API_KEY / HEADLESS_API_KEY
+from config.json next to this script (same file as the desktop app).
 Optional keys: HEADLESS_PORT, HEADLESS_INTERVAL (CLI flags override).
-
-Note: the HTTP API has no authentication — only expose it on a trusted
-network, or tunnel it (e.g. SSH port forwarding).
 """
 
 import argparse
@@ -36,10 +42,12 @@ import gzip
 import http.cookiejar
 import json
 import os
+import secrets
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -365,11 +373,26 @@ def get_used_last_30_mins(logs):
     return round(max(0.0, diff), 2)
 
 
+def read_history():
+    """Returns the rolling 24-hour usage log (may be empty on a fresh install)."""
+    try:
+        with open(LOG_FILE, "r", encoding="utf-8") as f:
+            logs = json.load(f)
+        if isinstance(logs, list):
+            return logs
+    except Exception:
+        pass
+    return []
+
+
 # ---------------------------------------------------------------------------
 # Shared state, auto-login rate limiter (max 3 per rolling hour)
 # ---------------------------------------------------------------------------
 
 _cfg = load_config()
+
+# API key required on every request; generated in main() if not configured.
+API_KEY = ""
 
 _state_lock = threading.Lock()
 _state = {
@@ -468,9 +491,11 @@ def try_auto_relogin(reason):
     try:
         left = _auto_logins_left()
         if left <= 0:
+            was_limited = snapshot_state().get("status") == "manual_relogin_required"
             update_state(status="manual_relogin_required",
                          message=f"{reason}: 3 auto-logins/hour used - trigger a manual relogin")
-            safe_print(f"[AUTO-LOGIN] hourly limit reached ({reason}); manual relogin required.")
+            if not was_limited:
+                safe_print(f"[AUTO-LOGIN] hourly limit reached ({reason}); manual relogin required.")
             return False
 
         _record_auto_login()
@@ -574,6 +599,8 @@ DASHBOARD_HTML = """<!doctype html>
   #relogin { display:none; margin-top:12px; background:var(--accent); border:0; color:#fff;
              font:600 13px "Segoe UI",system-ui; padding:9px 26px; border-radius:8px; cursor:pointer; }
   #relogin:hover { background:#7b6bd4; }
+  .link { display:inline-block; margin-top:12px; color:var(--sub); font-size:11px; text-decoration:none; }
+  .link:hover { color:var(--accent); }
 </style>
 </head>
 <body>
@@ -596,6 +623,7 @@ DASHBOARD_HTML = """<!doctype html>
   <div class="meta"><span id="updated">--</span><span id="logins"></span></div>
   <div class="status" id="status"></div>
   <button id="relogin">Relogin</button>
+  <a class="link" id="histlink" href="/history">Usage history →</a>
 </main>
 <script>
 const C = 2 * Math.PI * 80;
@@ -611,6 +639,9 @@ const STATUS_MSG = {
   unreachable: 'Server unreachable'
 };
 let last = null;
+const KEY = new URLSearchParams(location.search).get('key') || '';
+const q = KEY ? '?key=' + encodeURIComponent(KEY) : '';
+el('histlink').href = '/history' + q;
 
 function render(d) {
   if (d.status === 'ok') last = d;
@@ -649,18 +680,144 @@ function render(d) {
 }
 
 async function poll() {
-  try { render(await (await fetch('/api/quota')).json()); }
+  try { render(await (await fetch('/api/quota' + q)).json()); }
   catch (e) { render({ status: 'unreachable', message: 'Cannot reach server' }); }
 }
 
 el('relogin').onclick = async () => {
   el('relogin').disabled = true;
-  try { await fetch('/api/relogin', { method: 'POST' }); } catch (e) {}
+  try { await fetch('/api/relogin' + q, { method: 'POST' }); } catch (e) {}
   setTimeout(() => { el('relogin').disabled = false; poll(); }, 4000);
 };
 
 poll();
 setInterval(poll, 10000);
+</script>
+</body>
+</html>
+"""
+
+
+HISTORY_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WE Usage History</title>
+<style>
+  :root { --bg:#151821; --card:#1c1f2e; --fg:#f5f6fa; --sub:#a4b0be; --accent:#8c7ae6; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { background:var(--bg); color:var(--fg); font-family:"Segoe UI",system-ui,sans-serif;
+         min-height:100vh; display:flex; align-items:center; justify-content:center; padding:20px; }
+  .card { background:var(--card); border-radius:16px; padding:26px 30px;
+          width:min(96vw,780px); box-shadow:0 10px 30px rgba(0,0,0,.45); }
+  h1 { font-size:17px; margin-bottom:2px; }
+  .sub { color:var(--sub); font-size:12px; margin-bottom:18px; }
+  .stats { display:flex; gap:14px; margin-bottom:16px; flex-wrap:wrap; }
+  .stat { flex:1; min-width:130px; background:#151821; border-radius:10px; padding:10px 14px; }
+  .stat .v { font-size:18px; font-weight:700; }
+  .stat .l { color:var(--sub); font-size:11px; margin-top:2px; }
+  .chart { width:100%; height:auto; }
+  .grid { stroke:#2f3640; stroke-width:1; }
+  .lbl { fill:#a4b0be; font-size:10px; font-family:"Segoe UI",system-ui; }
+  .line { fill:none; stroke:#8c7ae6; stroke-width:2.5; stroke-linejoin:round; }
+  .area { fill:rgba(140,122,230,.15); }
+  .dot { fill:#8c7ae6; }
+  .empty { color:var(--sub); font-size:13px; text-align:center; padding:40px 0; }
+  a.back { color:var(--sub); font-size:12px; text-decoration:none; display:inline-block; margin-top:14px; }
+  a.back:hover { color:var(--accent); }
+</style>
+</head>
+<body>
+<main class="card">
+  <h1>Usage History</h1>
+  <div class="sub">Data recorded on every quota refresh (rolling 24-hour window)</div>
+  <div class="stats">
+    <div class="stat"><div class="v" id="consumed">–</div><div class="l">GB consumed in window</div></div>
+    <div class="stat"><div class="v" id="rate">–</div><div class="l">GB / hour average</div></div>
+    <div class="stat"><div class="v" id="points">–</div><div class="l">data points</div></div>
+  </div>
+  <svg class="chart" id="chart" viewBox="0 0 720 280" preserveAspectRatio="xMidYMid meet"></svg>
+  <div class="empty" id="empty" style="display:none">No history yet — data is recorded on every quota refresh.</div>
+  <a class="back" id="back" href="/">← Back to dashboard</a>
+</main>
+<script>
+const KEY = new URLSearchParams(location.search).get('key') || '';
+const q = KEY ? '?key=' + encodeURIComponent(KEY) : '';
+document.getElementById('back').href = '/' + q;
+
+function fmtTime(ts) {
+  return new Date(ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function render(pts) {
+  const svg = document.getElementById('chart');
+  const empty = document.getElementById('empty');
+  const consumedEl = document.getElementById('consumed');
+  const rateEl = document.getElementById('rate');
+  const pointsEl = document.getElementById('points');
+
+  if (!pts.length) {
+    svg.style.display = 'none';
+    empty.style.display = 'block';
+    consumedEl.textContent = rateEl.textContent = pointsEl.textContent = '–';
+    return;
+  }
+  svg.style.display = '';
+  empty.style.display = 'none';
+
+  const consumed = Math.max(0, pts[pts.length - 1].used - pts[0].used);
+  const hours = Math.max((pts[pts.length - 1].timestamp - pts[0].timestamp) / 3600, 0.01);
+  consumedEl.textContent = (Math.round(consumed * 100) / 100) + ' GB';
+  rateEl.textContent = (consumed / hours).toFixed(2) + ' GB/h';
+  pointsEl.textContent = pts.length;
+
+  const W = 720, H = 280, P = { l: 46, r: 14, t: 14, b: 30 };
+  const t0 = pts[0].timestamp, t1 = pts[pts.length - 1].timestamp;
+  const span = Math.max(t1 - t0, 1);
+  let yMin = Math.min.apply(null, pts.map(p => p.used));
+  let yMax = Math.max.apply(null, pts.map(p => p.used));
+  if (yMax - yMin < 1e-6) { yMin = Math.max(0, yMin - 1); yMax = yMin + 2; }
+  yMax += (yMax - yMin) * 0.08;
+  const X = t => P.l + (t - t0) / span * (W - P.l - P.r);
+  const Y = v => H - P.b - (v - yMin) / (yMax - yMin) * (H - P.t - P.b);
+
+  let g = '';
+  for (let i = 0; i <= 4; i++) {
+    const v = yMin + (yMax - yMin) * i / 4, y = Y(v);
+    g += '<line class="grid" x1="' + P.l + '" y1="' + y + '" x2="' + (W - P.r) + '" y2="' + y + '"/>';
+    g += '<text class="lbl" x="' + (P.l - 6) + '" y="' + (y + 3) + '" text-anchor="end">' + v.toFixed(1) + '</text>';
+  }
+  for (let i = 0; i <= 4; i++) {
+    const t = t0 + span * i / 4, x = X(t);
+    g += '<text class="lbl" x="' + x + '" y="' + (H - 8) + '" text-anchor="middle">' + fmtTime(t) + '</text>';
+  }
+  let path = '';
+  pts.forEach((p, i) => {
+    path += (i ? 'L' : 'M') + X(p.timestamp).toFixed(1) + ' ' + Y(p.used).toFixed(1) + ' ';
+  });
+  const areaPath = path + 'L ' + X(t1).toFixed(1) + ' ' + (H - P.b) +
+                   ' L ' + X(t0).toFixed(1) + ' ' + (H - P.b) + ' Z';
+  g += '<path class="area" d="' + areaPath + '"/>';
+  g += '<path class="line" d="' + path + '"/>';
+  g += '<circle class="dot" cx="' + X(t1).toFixed(1) + '" cy="' +
+       Y(pts[pts.length - 1].used).toFixed(1) + '" r="3.5"/>';
+  svg.innerHTML = g;
+}
+
+async function poll() {
+  try {
+    const d = await (await fetch('/api/history' + q)).json();
+    const pts = (d.history || []).slice().sort((a, b) => a.timestamp - b.timestamp);
+    render(pts);
+  } catch (e) {
+    document.getElementById('empty').style.display = 'block';
+    document.getElementById('empty').textContent = 'Cannot reach server';
+  }
+}
+
+poll();
+setInterval(poll, 30000);
 </script>
 </body>
 </html>
@@ -674,6 +831,32 @@ setInterval(poll, 10000);
 class Handler(BaseHTTPRequestHandler):
     server_version = "WEQuotaHeadless/1.0"
 
+    def _authorized(self) -> bool:
+        if not API_KEY:
+            return True
+        supplied = self.headers.get("X-API-Key", "")
+        if supplied and secrets.compare_digest(supplied, API_KEY):
+            return True
+        # Fallback for browsers: ?key=... in the URL
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            supplied = (qs.get("key") or [""])[0]
+        except Exception:
+            supplied = ""
+        return bool(supplied) and secrets.compare_digest(supplied, API_KEY)
+
+    def _unauthorized(self):
+        if self.path.split("?", 1)[0].startswith("/api"):
+            self._send(401, '{"error": "unauthorized: missing or invalid API key"}',
+                       "application/json; charset=utf-8")
+        else:
+            body = ("<html><body style='background:#151821;color:#f5f6fa;"
+                    "font-family:Segoe UI,sans-serif;display:flex;align-items:center;"
+                    "justify-content:center;height:100vh'><div>"
+                    "401 — append <b>?key=YOUR_API_KEY</b> to the URL."
+                    "</div></body></html>")
+            self._send(401, body, "text/html; charset=utf-8")
+
     def _send(self, code, body, ctype):
         data = body.encode("utf-8")
         self.send_response(code)
@@ -685,15 +868,27 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        if not self._authorized():
+            self._unauthorized()
+            return
         path = self.path.split("?", 1)[0]
         if path in ("/", "/index.html"):
             self._send(200, DASHBOARD_HTML, "text/html; charset=utf-8")
+        elif path in ("/history", "/history/"):
+            self._send(200, HISTORY_HTML, "text/html; charset=utf-8")
         elif path == "/api/quota":
             self._send(200, json.dumps(snapshot_state()), "application/json; charset=utf-8")
+        elif path == "/api/history":
+            hist = read_history()
+            self._send(200, json.dumps({"count": len(hist), "history": hist}),
+                       "application/json; charset=utf-8")
         else:
             self._send(404, '{"error": "not found"}', "application/json; charset=utf-8")
 
     def do_POST(self):
+        if not self._authorized():
+            self._unauthorized()
+            return
         path = self.path.split("?", 1)[0]
         if path == "/api/relogin":
             started = manual_relogin()
@@ -717,8 +912,15 @@ def main():
                     help="seconds between quota refreshes (default 120)")
     args = ap.parse_args()
 
-    global _cfg
+    global _cfg, API_KEY
     _cfg = cfg
+
+    API_KEY = (cfg.get("HEADLESS_API_KEY") or "").strip()
+    if not API_KEY:
+        API_KEY = secrets.token_urlsafe(24)
+        cfg["HEADLESS_API_KEY"] = API_KEY
+        save_config(cfg)
+        safe_print("[HEADLESS] no HEADLESS_API_KEY in config.json — generated a new one and saved it.")
 
     if not _cfg.get("LANDLINE") or not _cfg.get("MY_WE_PASSWORD"):
         safe_print("[INFO] LANDLINE / MY_WE_PASSWORD are not set in config.json — logins will fail until configured.")
@@ -727,8 +929,8 @@ def main():
 
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     display_host = "127.0.0.1" if args.host in ("0.0.0.0", "") else args.host
-    safe_print(f"[HEADLESS] dashboard: http://{display_host}:{args.port}/")
-    safe_print(f"[HEADLESS] API:       http://{display_host}:{args.port}/api/quota")
+    safe_print(f"[HEADLESS] dashboard: http://{display_host}:{args.port}/?key={API_KEY}")
+    safe_print(f"[HEADLESS] API:       http://{display_host}:{args.port}/api/quota  (header: X-API-Key)")
     safe_print(f"[HEADLESS] polling every {args.interval}s | auto-relogin limit: {AUTO_LOGIN_LIMIT}/hour")
     try:
         srv.serve_forever()

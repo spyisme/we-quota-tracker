@@ -8,9 +8,10 @@ returns, so the machine holding your credentials can stay headless.
 Usage:
     python headlessgui.py
 
-The server URL is stored as SERVER_URL in config.json and can be
-changed via the widget's settings (gear icon). Endpoints used:
-    GET  {server}/api/quota
+The server URL and API key are stored in config.json (SERVER_URL /
+HEADLESS_API_KEY — the same key headless.py uses) and can be changed
+via the widget's settings (gear icon). Endpoints used:
+    GET  {server}/api/quota      (header: X-API-Key)
     POST {server}/api/relogin
 """
 
@@ -29,7 +30,8 @@ except ImportError:
     from gui import (QuotaWidget, load_config, save_config, keep_desktop_behavior,
                      safe_print, setup_entry_context_menu)
 
-CONFIG_KEY = "SERVER_URL"
+CONFIG_KEY       = "SERVER_URL"
+CONFIG_KEY_FIELD = "HEADLESS_API_KEY"
 DEFAULT_SERVER_URL = "http://127.0.0.1:8787"
 
 
@@ -37,13 +39,15 @@ DEFAULT_SERVER_URL = "http://127.0.0.1:8787"
 # Tiny API client (standard library only)
 # ---------------------------------------------------------------------------
 
-def api_get(url, timeout=10):
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
+def api_get(url, api_key="", timeout=10):
+    req = urllib.request.Request(url, headers={"X-API-Key": api_key} if api_key else {})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def api_post(url, timeout=15):
-    req = urllib.request.Request(url, data=b"", method="POST")
+def api_post(url, api_key="", timeout=15):
+    req = urllib.request.Request(url, data=b"", method="POST",
+                                 headers={"X-API-Key": api_key} if api_key else {})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -68,7 +72,7 @@ class ServerDialog(tk.Toplevel):
     DANGER  = "#e84118"
     BORDER  = "#2f3640"
 
-    def __init__(self, parent, current="", on_save=None, on_close=None):
+    def __init__(self, parent, current="", current_key="", on_save=None, on_close=None):
         super().__init__(parent)
         self.on_save = on_save
         self.on_close = on_close
@@ -148,11 +152,43 @@ class ServerDialog(tk.Toplevel):
         entry.bind("<Return>", lambda _: self._save())
         setup_entry_context_menu(entry)
 
+        tk.Label(body, text="API Key (from headless.py config)", fg=self.SUB, bg=self.BG,
+                 font=("Segoe UI", 8), anchor="w").pack(fill=tk.X, pady=(12, 2))
+
+        self._key_var = tk.StringVar(value=current_key or "")
+
+        key_row = tk.Frame(body, bg=self.BG)
+        key_row.pack(fill=tk.X)
+
+        key_entry = tk.Entry(
+            key_row, textvariable=self._key_var, show="*",
+            bg=self.SURFACE, fg=self.FG, insertbackground=self.FG,
+            relief=tk.FLAT, font=("Segoe UI", 10),
+            highlightthickness=1, highlightbackground=self.BORDER,
+            highlightcolor=self.ACCENT
+        )
+        key_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=6, padx=(0, 4))
+        key_entry.bind("<Return>", lambda _: self._save())
+        setup_entry_context_menu(key_entry)
+
+        shown = tk.BooleanVar(value=False)
+
+        def _toggle():
+            key_entry.config(show="" if not shown.get() else "*")
+            shown.set(not shown.get())
+
+        eye = tk.Label(key_row, text="👁", fg=self.SUB, bg=self.BG,
+                       cursor="hand2", font=("Segoe UI", 10), padx=3)
+        eye.pack(side=tk.LEFT)
+        eye.bind("<Button-1>", lambda _: _toggle())
+        eye.bind("<Enter>",    lambda _: eye.config(fg=self.FG))
+        eye.bind("<Leave>",    lambda _: eye.config(fg=self.SUB))
+
         tk.Label(
             body,
             text="e.g. http://192.168.1.10:8787 — run headless.py on that machine.",
             fg=self.SUB, bg=self.BG, font=("Segoe UI", 7, "italic")
-        ).pack(pady=(8, 0))
+        ).pack(pady=(10, 0))
 
         btn_row = tk.Frame(body, bg=self.BG)
         btn_row.pack(fill=tk.X, pady=(14, 0))
@@ -183,10 +219,11 @@ class ServerDialog(tk.Toplevel):
 
         cfg = load_config()
         cfg[CONFIG_KEY] = url
+        cfg[CONFIG_KEY_FIELD] = self._key_var.get().strip()
         save_config(cfg)
 
         if self.on_save:
-            self.on_save(url)
+            self.on_save(url, cfg[CONFIG_KEY_FIELD])
         self.destroy()
 
     def _position_dialog(self, parent):
@@ -236,8 +273,10 @@ class ServerDialog(tk.Toplevel):
 class HeadlessQuotaWidget(QuotaWidget):
 
     def __init__(self, root):
-        # Must exist before super().__init__(): on_startup() (called there) reads it.
-        self.server_url = normalize_url(load_config().get(CONFIG_KEY) or "")
+        # Must exist before super().__init__(): on_startup() (called there) reads them.
+        cfg = load_config()
+        self.server_url = normalize_url(cfg.get(CONFIG_KEY) or "")
+        self.api_key = (cfg.get(CONFIG_KEY_FIELD) or "").strip()
         super().__init__(root)
         self.root.title("WE Quota Tracker (Remote)")
         self.lbl_footer.config(text=f"Created by SPY  •  {self.server_url or 'no server'}")
@@ -252,15 +291,16 @@ class HeadlessQuotaWidget(QuotaWidget):
 
     def open_settings(self):
         self.is_settings_open = True
-        ServerDialog(self.root, current=self.server_url,
+        ServerDialog(self.root, current=self.server_url, current_key=self.api_key,
                      on_save=self._on_server_saved,
                      on_close=self._on_settings_closed)
 
     def _on_settings_closed(self):
         self.is_settings_open = False
 
-    def _on_server_saved(self, url):
+    def _on_server_saved(self, url, api_key):
         self.server_url = url
+        self.api_key = api_key
         self.lbl_footer.config(text=f"Created by SPY  •  {url}")
         self.schedule_refresh(0)
 
@@ -272,7 +312,12 @@ class HeadlessQuotaWidget(QuotaWidget):
 
         def fetch_thread():
             try:
-                data = api_get(f"{self.server_url}/api/quota")
+                data = api_get(f"{self.server_url}/api/quota", self.api_key)
+            except urllib.error.HTTPError as e:
+                if e.code == 401:
+                    data = {"status": "unauthorized", "message": "Invalid or missing API key (check Settings)"}
+                else:
+                    data = {"status": "unreachable", "message": f"Server error: HTTP {e.code}"}
             except Exception as e:
                 data = {"status": "unreachable", "message": f"Cannot reach server: {e}"}
             self.root.after(0, self.on_api_done, data)
@@ -295,7 +340,7 @@ class HeadlessQuotaWidget(QuotaWidget):
 
             def relogin_thread():
                 try:
-                    api_post(f"{self.server_url}/api/relogin")
+                    api_post(f"{self.server_url}/api/relogin", self.api_key)
                 except Exception as e:
                     safe_print(f"Relogin request failed: {e}")
                 time.sleep(1.5)
@@ -379,6 +424,16 @@ class HeadlessQuotaWidget(QuotaWidget):
             self.canvas.itemconfig(self.lbl_total,   text="")
             self.lbl_timestamp.config(text=data.get("message") or "Login failed on server")
 
+        elif status == "unauthorized":
+            self.btn_refresh.config(state="normal", text="Refresh")
+            self.canvas.itemconfig(self.lbl_gb,      text="No access", fill=self.red)
+            self.canvas.itemconfig(self.lbl_percent, text="invalid API key")
+            self.canvas.itemconfig(self.lbl_total,   text="check Settings")
+            self.canvas.itemconfig(self.arc, extent=0, outline=self.red)
+            self.lbl_days.config(text="")
+            self.lbl_recent.config(text="")
+            self.lbl_timestamp.config(text=(data.get("message") or "Unauthorized")[:60])
+
         else:  # unreachable or unknown
             self.btn_refresh.config(state="normal", text="Refresh")
             self.canvas.itemconfig(self.lbl_gb,      text="Offline", fill=self.red)
@@ -386,7 +441,9 @@ class HeadlessQuotaWidget(QuotaWidget):
             self.canvas.itemconfig(self.lbl_total,   text="")
             self.lbl_timestamp.config(text=(data.get("message") or "Cannot reach server")[:60])
 
-        self.schedule_refresh(120000)
+        # Poll faster while the server is in a transitional/error state,
+        # lazily once everything is fine.
+        self.schedule_refresh(120000 if status == "ok" else 15000)
 
 
 def main():

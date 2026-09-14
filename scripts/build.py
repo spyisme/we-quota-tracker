@@ -3,15 +3,21 @@ import subprocess
 import sys
 from pathlib import Path
 
+TARGETS = {
+    "mywe":        {"name": "MyWE",        "script": "src/gui.py"},
+    "headlessgui": {"name": "HeadlessGUI", "script": "headlessgui.py"},
+}
 
-def build():
+
+def build(target):
+    cfg = TARGETS[target]
     print("========================================================")
-    print("  Building MyWE Executable")
+    print(f"  Building {cfg['name']} Executable")
     print("========================================================")
 
     # Resolve paths relative to the project root (one level above scripts/)
     root_dir = Path(__file__).resolve().parent.parent
-    main_file = root_dir / "src" / "gui.py"
+    main_file = root_dir / cfg["script"]
     dist_dir = root_dir / "dist"
     work_dir = root_dir / "build"
     spec_dir = root_dir / "build"
@@ -23,7 +29,7 @@ def build():
         "--noconsole",
         "--onefile",
         "--name",
-        "MyWE",
+        cfg["name"],
         "--clean",
         "--distpath",
         str(dist_dir),
@@ -46,7 +52,7 @@ def build():
     result = subprocess.run(cmd, cwd=root_dir)
 
     if result.returncode == 0:
-        exe_path = dist_dir / "MyWE.exe"
+        exe_path = dist_dir / f"{cfg['name']}.exe"
         print("\n========================================================")
         print("  Build completed successfully!")
         print(f"  Executable: {exe_path}")
@@ -59,4 +65,8 @@ def build():
 
 
 if __name__ == "__main__":
-    build()
+    target = sys.argv[1].lower() if len(sys.argv) > 1 else "mywe"
+    if target not in TARGETS:
+        print(f"[ERROR] Unknown target '{target}'. Choose from: {', '.join(TARGETS)}")
+        sys.exit(1)
+    build(target)

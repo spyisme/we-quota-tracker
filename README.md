@@ -80,6 +80,27 @@ To package the app into a standalone Windows executable (`dist/MyWE.exe`):
 ```bash
 python scripts/build.py
 ```
+Use `python scripts/build.py headlessgui` to build the remote widget (`dist/HeadlessGUI.exe`) instead.
+
+---
+
+## Headless Mode (server + remote widget)
+
+Run the tracker on a headless machine (server, NAS, Raspberry Pi...) and view it from anywhere on your network.
+
+**1. Start the headless server** (same `config.json` as the desktop app):
+```bash
+python headless.py --host 0.0.0.0 --port 8787 --interval 120
+```
+On first run it generates a random API key, saves it to `config.json` (`HEADLESS_API_KEY`) and prints the dashboard URL. It runs the same auto-relogin logic as the app (max 3 automatic logins per rolling hour, then it waits for a manual relogin).
+
+**2. View the data** — any of:
+- **Browser dashboard**: open `http://<server-ip>:8787/?key=YOUR_KEY` (auto-refreshing, color-coded gauge with remaining days and a Relogin button). The "Usage history" link opens `http://<server-ip>:8787/history?key=YOUR_KEY` — a chart of consumed quota over the rolling 24-hour window, with GB/hour average.
+- **JSON API** (requires the `X-API-Key` header):
+  - `GET /api/quota` — latest quota state
+  - `GET /api/history` — usage history (rolling 24-hour log)
+  - `POST /api/relogin` — manual re-login (always allowed)
+- **Remote desktop widget** (`headlessgui.py` / `HeadlessGUI.exe`): the same widget UI as the main app, but it reads from the server's API instead of querying WE directly. Set the server URL and API key in its settings (gear icon); they're stored in its own `config.json` next to it.
 
 ---
 
@@ -91,7 +112,9 @@ python scripts/build.py
 │   ├── gui.py          # Main Tkinter desktop application & Win32 system tray
 │   └── capsolver.py    # Gemini AI OCR captcha solver module (urllib)
 ├── scripts/
-│   └── build.py        # PyInstaller build automation script
+│   └── build.py        # PyInstaller build automation script (MyWE / HeadlessGUI)
+├── headless.py         # Headless server: HTML dashboard + JSON API (stdlib only)
+├── headlessgui.py      # Remote desktop widget reading from the headless server
 ├── main.py             # Terminal quick-check CLI script
 ├── requirements.txt    # Build-only dependencies (PyInstaller)
 ├── README.md           # Project documentation
