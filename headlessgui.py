@@ -34,20 +34,29 @@ CONFIG_KEY       = "SERVER_URL"
 CONFIG_KEY_FIELD = "HEADLESS_API_KEY"
 DEFAULT_SERVER_URL = "http://127.0.0.1:8787"
 
+# Present as a normal Windows 10 browser instead of "Python-urllib/3.x"
+USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
+
 
 # ---------------------------------------------------------------------------
 # Tiny API client (standard library only)
 # ---------------------------------------------------------------------------
 
 def api_get(url, api_key="", timeout=10):
-    req = urllib.request.Request(url, headers={"X-API-Key": api_key} if api_key else {})
+    headers = {"User-Agent": USER_AGENT}
+    if api_key:
+        headers["X-API-Key"] = api_key
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
 def api_post(url, api_key="", timeout=15):
-    req = urllib.request.Request(url, data=b"", method="POST",
-                                 headers={"X-API-Key": api_key} if api_key else {})
+    headers = {"User-Agent": USER_AGENT}
+    if api_key:
+        headers["X-API-Key"] = api_key
+    req = urllib.request.Request(url, data=b"", method="POST", headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
