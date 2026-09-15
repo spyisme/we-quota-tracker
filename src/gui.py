@@ -669,7 +669,9 @@ def log_usage(used, remain, total):
         logs = []
 
     logs.append({"timestamp": now, "used": used, "remain": remain, "total": total})
-    logs = [log for log in logs if log["timestamp"] >= now - 86400]
+
+    # Full history is kept (no time-based pruning); the file grows by
+    # ~720 small entries/day at the default 2-minute refresh interval.
 
     with open(LOG_FILE, "w", encoding="utf-8") as f:
         json.dump(logs, f)

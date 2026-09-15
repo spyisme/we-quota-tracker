@@ -18,7 +18,7 @@ Built with **zero external runtime dependencies** (standard Python library + nat
 - **AI Captcha Solving**: Automatically resolves login captchas via Google Gemini (`gemini-3.1-flash`) using standard `urllib.request`.
 - **System Tray Integration**: Native Windows system tray integration via `ctypes` (`Shell_NotifyIconW`) with customizable popup menu (Show/Hide, Settings, Reset Position, Exit).
 - **Vector UI**: Crisp vector-rendered settings gear button via native Tkinter canvas (no Pillow dependency).
-- **Usage History & Deltas**: Rolling 24-hour log persistence (`quota_log.json`) tracking 30-minute consumption deltas.
+- **Usage History & Deltas**: Persistent, unlimited usage log (`quota_log.json`) tracking 30-minute consumption deltas.
 - **Built-in Configuration UI**: Modal settings dialog to enter your credentials and API key directly in the app.
 - **Single Instance & Desktop Pinning**: Native mutex-based single instance handling and desktop-pinning behavior.
 - **Lightweight Executable**: Compiles into a compact standalone `.exe` (~11MB) using PyInstaller.
@@ -95,10 +95,10 @@ python headless.py --host 0.0.0.0 --port 8787 --interval 120
 On first run it generates a random API key, saves it to `config.json` (`HEADLESS_API_KEY`) and prints the dashboard URL. It runs the same auto-relogin logic as the app (max 3 automatic logins per rolling hour, then it waits for a manual relogin).
 
 **2. View the data** — any of:
-- **Browser dashboard**: open `http://<server-ip>:8787/?key=YOUR_KEY` (auto-refreshing, color-coded gauge with remaining days and a Relogin button). The "Usage history" link opens `http://<server-ip>:8787/history?key=YOUR_KEY` — a chart of consumed quota over the rolling 24-hour window, with GB/hour average.
+- **Browser dashboard**: open `http://<server-ip>:8787/?key=YOUR_KEY` (auto-refreshing, color-coded gauge with remaining days and a Relogin button). The "Usage history" link opens `http://<server-ip>:8787/history?key=YOUR_KEY` — a chart of consumed quota over the full recorded history, with GB/hour average.
 - **JSON API** (requires the `X-API-Key` header):
   - `GET /api/quota` — latest quota state
-  - `GET /api/history` — usage history (rolling 24-hour log)
+  - `GET /api/history` — full usage history (unlimited)
   - `POST /api/relogin` — manual re-login (always allowed)
 - **Remote desktop widget** (`headlessgui.py` / `HeadlessGUI.exe`): the same widget UI as the main app, but it reads from the server's API instead of querying WE directly. Set the server URL and API key in its settings (gear icon); they're stored in its own `config.json` next to it.
 

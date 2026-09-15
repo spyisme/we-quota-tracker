@@ -15,7 +15,7 @@ Endpoints (all require the API key):
     GET  /              auto-refreshing HTML dashboard (open with ?key=YOUR_KEY)
     GET  /history       usage history chart page (same key rules)
     GET  /api/quota     JSON snapshot of the latest quota state
-    GET  /api/history   JSON usage history (rolling 24-hour log)
+    GET  /api/history   JSON usage history (full recorded log, unlimited)
     POST /api/relogin   manually trigger a re-login (always allowed;
                         ignores the 3-per-hour auto-login limit)
 
@@ -344,7 +344,9 @@ def log_usage(used, remain, total):
         logs = []
 
     logs.append({"timestamp": now, "used": used, "remain": remain, "total": total})
-    logs = [log for log in logs if log["timestamp"] >= now - 86400]
+
+    # Full history is kept (no time-based pruning); the file grows by
+    # ~720 small entries/day at the default 2-minute refresh interval.
 
     with open(LOG_FILE, "w", encoding="utf-8") as f:
         json.dump(logs, f)
@@ -376,7 +378,7 @@ def get_used_last_30_mins(logs):
 
 
 def read_history():
-    """Returns the rolling 24-hour usage log (may be empty on a fresh install)."""
+    """Returns the full usage history log (may be empty on a fresh install)."""
     try:
         with open(LOG_FILE, "r", encoding="utf-8") as f:
             logs = json.load(f)
@@ -733,9 +735,9 @@ HISTORY_HTML = """<!doctype html>
 <body>
 <main class="card">
   <h1>Usage History</h1>
-  <div class="sub">Data recorded on every quota refresh (rolling 24-hour window)</div>
+  <div class="sub">Full usage history — recorded on every quota refresh</div>
   <div class="stats">
-    <div class="stat"><div class="v" id="consumed">–</div><div class="l">GB consumed in window</div></div>
+    <div class="stat"><div class="v" id="consumed">–</div><div class="l">GB consumed since first record</div></div>
     <div class="stat"><div class="v" id="rate">–</div><div class="l">GB / hour average</div></div>
     <div class="stat"><div class="v" id="points">–</div><div class="l">data points</div></div>
   </div>
@@ -748,8 +750,13 @@ const KEY = new URLSearchParams(location.search).get('key') || '';
 const q = KEY ? '?key=' + encodeURIComponent(KEY) : '';
 document.getElementById('back').href = '/' + q;
 
-function fmtTime(ts) {
-  return new Date(ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+function fmtTime(ts, withDate) {
+  const d = new Date(ts * 1000);
+  if (withDate) {
+    return d.toLocaleDateString([], { day: '2-digit', month: 'short' }) +
+           ' ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
 function render(pts) {
@@ -792,7 +799,8 @@ function render(pts) {
   }
   for (let i = 0; i <= 4; i++) {
     const t = t0 + span * i / 4, x = X(t);
-    g += '<text class="lbl" x="' + x + '" y="' + (H - 8) + '" text-anchor="middle">' + fmtTime(t) + '</text>';
+    g += '<text class="lbl" x="' + x + '" y="' + (H - 8) + '" text-anchor="middle">' +
+         fmtTime(t, span > 86400) + '</text>';
   }
   let path = '';
   pts.forEach((p, i) => {
