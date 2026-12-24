@@ -1,5 +1,7 @@
 # MyWE - My We Egypt Quota Monitor
 
+![README views](https://visitor-badge.laobi.icu/badge?page_id=spyisme.we-quota-tracker&left_text=views)
+
 <p align="center">
   <img src="imgs/mywe.png" alt="Preview 1" width="45%" />
   <img src="imgs/mywe2.jpeg" alt="Preview 2" width="45%" />
