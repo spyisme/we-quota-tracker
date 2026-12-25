@@ -1,14 +1,17 @@
-# MyWE - My We Egypt Quota Monitor
+# WE Internet Quota Tracker – My WE (Telecom Egypt)
 
 ![README views](https://visitor-badge.laobi.icu/badge?page_id=spyisme.we-quota-tracker&left_text=views)
 
 <p align="center">
-  <img src="imgs/mywe.png" alt="Preview 1" width="45%" />
+  <img src="imgs/mywe.png" alt="WE Internet Quota Tracker showing remaining Telecom Egypt internet quota" width="45%" />
   <img src="imgs/mywe2.jpeg" alt="Preview 2" width="45%" />
 </p>
 
-A lightweight desktop application and system tray utility to monitor Telecom Egypt (WE) internet quota in real time, featuring automated AI-powered captcha solving.
-Built with **zero external runtime dependencies** (standard Python library + native Win32 `ctypes` bindings) for an ultra-lightweight footprint and minimal executable size.
+MyWE is a lightweight Python desktop application for monitoring your Telecom Egypt (WE) home internet quota in real time.
+
+Track your remaining internet quota, consumed data, usage history, and subscription renewal date directly from your Windows desktop. The application includes automated captcha solving, system tray integration, and a headless monitoring mode with a remote dashboard.
+
+Built for Telecom Egypt WE subscribers who want a convenient way to monitor their home internet usage without repeatedly logging into the My WE portal.
 
 ---
 
