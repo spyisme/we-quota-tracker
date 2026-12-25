@@ -1,0 +1,53 @@
+name: Release MyWE for Windows
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          architecture: x64
+      - run: python -m pip install -r requirements.txt pyinstaller==6.22.0
+      - run: python scripts/build.py mywe
+      - name: Check packaged desktop app
+        shell: python
+        run: |
+          from PyInstaller.archive.readers import CArchiveReader
+          app = CArchiveReader("dist/MyWE.exe")
+          assert "gui" in app.toc
+          modules = app.open_embedded_archive("PYZ.pyz").toc
+          assert "tkinter" in modules and "src.capsolver" in modules
+          assert not any(k.lower().endswith(("config.json", "session_data.json", "quota_log.json")) for k in app.toc)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MyWE
+          path: dist/MyWE.exe
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: MyWE
+      - name: Publish Windows executable
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum MyWE.exe
+          gh release create "$GITHUB_REF_NAME" MyWE.exe --repo "$GITHUB_REPOSITORY" --verify-tag --title "MyWE $GITHUB_REF_NAME" --notes 'Download **MyWE.exe** to run the desktop quota monitor on 64-bit Windows. Python is not required.'
